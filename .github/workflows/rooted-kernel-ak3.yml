@@ -198,7 +198,7 @@ jobs:
             refq=$(jq -rn --arg r "$ref" '$r|@uri')
             curl -fsSL -H "Authorization: Bearer $GH_TOKEN" \
               "https://api.github.com/repos/${repo}/contents/Makefile?ref=${refq}" \
-              | jq -r '.content // ""' | base64 -d 2>/dev/null | head -n 40 \
+              | jq -r '.content // ""' | base64 -d 2>/dev/null | sed -n '1,40p' \
               | sed -nE 's/^(VERSION|PATCHLEVEL|SUBLEVEL)[[:space:]]*=[[:space:]]*([0-9]+).*/\1=\2/p' \
               | awk -F= '{v[$1]=$2} END { if (v["VERSION"]!="" && v["PATCHLEVEL"]!="") printf "%s.%s.%s", v["VERSION"], v["PATCHLEVEL"], (v["SUBLEVEL"]==""?"0":v["SUBLEVEL"]) }'
           }
@@ -388,16 +388,11 @@ jobs:
           echo "enable_bbg=$ENABLE_BBG" >> "$GITHUB_OUTPUT"
           echo "enable_bbrv1=$ENABLE_BBRV1" >> "$GITHUB_OUTPUT"
           echo "enable_unicode_fix=$ENABLE_UNICODE_FIX" >> "$GITHUB_OUTPUT"
-          {
-            echo "extra_configs<<EOF"
-            printf '%b' "$EXTRA_CONFIGS"
-            echo "EOF"
-          } >> "$GITHUB_OUTPUT"
-          {
-            echo "kernel_fragments<<EOF"
-            printf '%s' "$FRAGMENTS"
-            echo "EOF"
-          } >> "$GITHUB_OUTPUT"
+          # 单行输出（避免 GITHUB_OUTPUT heredoc 解析问题）：空格分隔，build 阶段按空格拆分
+          EXTRA_CONFIGS_LINE=$(printf '%b' "$EXTRA_CONFIGS" | tr '\n' ' ' | sed 's/[[:space:]]*$//')
+          echo "extra_configs=${EXTRA_CONFIGS_LINE}" >> "$GITHUB_OUTPUT"
+          FRAGMENTS_LINE=$(printf '%s' "$FRAGMENTS" | tr '\n' ' ' | sed 's/[[:space:]]*$//')
+          echo "kernel_fragments=${FRAGMENTS_LINE}" >> "$GITHUB_OUTPUT"
           echo "artifact_base=$ARTIFACT_BASE" >> "$GITHUB_OUTPUT"
 
           echo "--- resolve summary ---"
@@ -549,7 +544,7 @@ jobs:
             echo "CONFIG_KALLSYMS_ALL=y"
             echo "CONFIG_KPROBES=y"
           } >> "$CFG"
-          if [ -n "$EXTRA_CONFIGS" ]; then printf '%b' "$EXTRA_CONFIGS" >> "$CFG"; fi
+          if [ -n "$EXTRA_CONFIGS" ]; then printf '%s\n' $EXTRA_CONFIGS >> "$CFG"; fi
 
           make O=out dsh_defconfig
           make O=out olddefconfig
@@ -557,7 +552,7 @@ jobs:
 
           # 逐项校验必须 =y
           REQUIRED="CONFIG_KSU CONFIG_KALLSYMS CONFIG_KALLSYMS_ALL"
-          [ -z "$EXTRA_CONFIGS" ] || REQUIRED="$REQUIRED $(printf '%b' "$EXTRA_CONFIGS" | sed -nE 's/^(CONFIG_[A-Za-z0-9_]+)=.*/\1/p' | tr '\n' ' ')"
+          [ -z "$EXTRA_CONFIGS" ] || REQUIRED="$REQUIRED $(printf '%s\n' $EXTRA_CONFIGS | sed -nE 's/^(CONFIG_[A-Za-z0-9_]+)=.*/\1/p' | tr '\n' ' ')"
           missing=""
           for c in $REQUIRED; do
             grep -qE "^${c}=y$" out/.config || missing="$missing $c"
