@@ -1,0 +1,696 @@
+name: Rooted Kernel AK3 Build
+
+# ============================================================================
+# dsh-next — 带 root 的 Android 内核 + AnyKernel3 卡刷包 + root 管理器 APK
+#
+# job 分工：
+#   resolve-versions : 校验参数；解析内核源码(仓库/分支/defconfig)并按 Makefile
+#                      实测版本锁定小版本；解析管理器 latest release 的 APK 与
+#                      UAPI(或 KernelPatch 版本)；校验功能兼容性。
+#   build            : 集成 KernelSU(或跳过)；应用 SUSFS/BBG/Unicode 补丁；写入
+#                      CONFIG 并逐项校验 .config 中 =y；编译出 Image/Image.gz。
+#   package          : 生成 AnyKernel3 zip + 下载管理器 APK，作为两个 artifact。
+#
+# 注意：本工作流自身不 push、不触发。对外动作由人工确认后另行执行。
+# ============================================================================
+
+on:
+  workflow_dispatch:
+    inputs:
+      # ---------- 厂商与机型 ----------
+      vendor:
+        description: "厂商族"
+        required: true
+        type: choice
+        default: "oneplus"
+        options: ["oneplus", "xiaomi", "google", "nothing", "motorola", "samsung", "sony", "custom"]
+      device:
+        description: "机型显示名或 codename（需匹配 kernel-sources.json 中某条；vendor=custom 可自由填写）"
+        required: true
+        type: string
+        default: "OnePlus 12"
+      kernel_version:
+        description: "锁定内核小版本，如 6.1.118 / 5.15.180 / 4.19.157（锁定到具体 patch，不写主版本号）"
+        required: true
+        type: string
+        default: "6.1.118"
+
+      # ---------- root 管理器 ----------
+      manager:
+        description: "root 管理器"
+        required: true
+        type: choice
+        default: "kernelsu"
+        options: ["kernelsu", "kernelsu-next", "sukisu-ultra", "sukisu-nova", "magisk", "magisk-alpha", "apatch", "custom"]
+      custom_manager_repo:
+        description: "衍生/自定义管理器仓库 owner/repo（manager=custom 时必填，如 Rouyashiki/YukiSU、rsuntk/KernelSU）"
+        required: false
+        type: string
+        default: ""
+      custom_manager_ref:
+        description: "自定义管理器 ref/tag（留空取 latest release；如 Rouyashiki/YukiSU 用 v1.8.0）"
+        required: false
+        type: string
+        default: ""
+
+      # ---------- 自定义内核源码 ----------
+      custom_kernel_repo:
+        description: "自定义内核仓库 owner/repo 或完整 https URL（vendor=custom 时必填）"
+        required: false
+        type: string
+        default: ""
+      custom_kernel_branch:
+        description: "自定义内核分支/tag（vendor=custom 时必填）"
+        required: false
+        type: string
+        default: ""
+      custom_defconfig:
+        description: "自定义 defconfig 名（vendor=custom 可选，留空自动搜索）"
+        required: false
+        type: string
+        default: ""
+
+      # ---------- 内核功能（CONFIG 型逐项校验 =y；补丁型校验补丁应用成功） ----------
+      enable_kpm:
+        description: "KPM（CONFIG_KPM=y；需 KernelSU-Next/SukiSU 等）"
+        required: false
+        type: boolean
+        default: false
+      enable_susfs:
+        description: "SUSFS（CONFIG_KSU_SUSFS=y；应用 simonpunk/susfs4ksu 补丁）"
+        required: false
+        type: boolean
+        default: false
+      enable_bbg:
+        description: "BBG（Boot Block Guard，补丁型；需填写 bbg_patch_repo）"
+        required: false
+        type: boolean
+        default: false
+      enable_bbrv1:
+        description: "BBRv1（CONFIG_TCP_CONG_BBR=y，Google BBR 拥塞控制）"
+        required: false
+        type: boolean
+        default: false
+      enable_unicode_fix:
+        description: "Unicode 零宽绕过修复（补丁型；应用 qingxuan40/Unicode_bypass_Fix）"
+        required: false
+        type: boolean
+        default: false
+      bbg_patch_repo:
+        description: "BBG 补丁仓库 owner/repo（enable_bbg=true 时必填；未内置已验证 BBG 源码引用）"
+        required: false
+        type: string
+        default: ""
+      bbg_patch_ref:
+        description: "BBG 补丁仓库 ref/tag"
+        required: false
+        type: string
+        default: ""
+
+      # ---------- 打包 ----------
+      boot_block:
+        description: "boot 分区块设备路径（留空用 kernel-sources.json 内机型默认值）"
+        required: false
+        type: string
+        default: ""
+
+env:
+  AOSP_CLANG_VERSION: ${{ vars.AOSP_CLANG_VERSION || 'clang-r487747c' }}
+
+concurrency:
+  group: rooted-kernel-${{ github.run_id }}
+  cancel-in-progress: false
+
+permissions:
+  contents: read
+
+jobs:
+  # --------------------------------------------------------------------------
+  # 1. 解析与校验
+  # --------------------------------------------------------------------------
+  resolve-versions:
+    name: Resolve versions & sources
+    runs-on: ubuntu-24.04
+    outputs:
+      kernel_repo: ${{ steps.resolve.outputs.kernel_repo }}
+      kernel_ref: ${{ steps.resolve.outputs.kernel_ref }}
+      kernel_defconfig: ${{ steps.resolve.outputs.kernel_defconfig }}
+      kernel_arch: ${{ steps.resolve.outputs.kernel_arch }}
+      boot_block: ${{ steps.resolve.outputs.boot_block }}
+      source_label: ${{ steps.resolve.outputs.source_label }}
+      manager: ${{ steps.resolve.outputs.manager }}
+      manager_repo: ${{ steps.resolve.outputs.manager_repo }}
+      manager_version: ${{ steps.resolve.outputs.manager_version }}
+      manager_apk_url: ${{ steps.resolve.outputs.manager_apk_url }}
+      manager_apk_name: ${{ steps.resolve.outputs.manager_apk_name }}
+      uapi_version: ${{ steps.resolve.outputs.uapi_version }}
+      ksu_ref: ${{ steps.resolve.outputs.ksu_ref }}
+      integrate_ksu: ${{ steps.resolve.outputs.integrate_ksu }}
+      enable_kpm: ${{ steps.resolve.outputs.enable_kpm }}
+      enable_susfs: ${{ steps.resolve.outputs.enable_susfs }}
+      enable_bbg: ${{ steps.resolve.outputs.enable_bbg }}
+      enable_bbrv1: ${{ steps.resolve.outputs.enable_bbrv1 }}
+      enable_unicode_fix: ${{ steps.resolve.outputs.enable_unicode_fix }}
+      extra_configs: ${{ steps.resolve.outputs.extra_configs }}
+      kernel_fragments: ${{ steps.resolve.outputs.kernel_fragments }}
+      artifact_base: ${{ steps.resolve.outputs.artifact_base }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Resolve everything
+        id: resolve
+        env:
+          VENDOR: ${{ inputs.vendor }}
+          DEVICE: ${{ inputs.device }}
+          KERNEL_VERSION: ${{ inputs.kernel_version }}
+          MANAGER: ${{ inputs.manager }}
+          CUSTOM_MANAGER_REPO: ${{ inputs.custom_manager_repo }}
+          CUSTOM_MANAGER_REF: ${{ inputs.custom_manager_ref }}
+          CUSTOM_KERNEL_REPO: ${{ inputs.custom_kernel_repo }}
+          CUSTOM_KERNEL_BRANCH: ${{ inputs.custom_kernel_branch }}
+          CUSTOM_DEFCONFIG: ${{ inputs.custom_defconfig }}
+          ENABLE_KPM: ${{ inputs.enable_kpm }}
+          ENABLE_SUSFS: ${{ inputs.enable_susfs }}
+          ENABLE_BBG: ${{ inputs.enable_bbg }}
+          ENABLE_BBRV1: ${{ inputs.enable_bbrv1 }}
+          ENABLE_UNICODE_FIX: ${{ inputs.enable_unicode_fix }}
+          BBG_PATCH_REPO: ${{ inputs.bbg_patch_repo }}
+          BBG_PATCH_REF: ${{ inputs.bbg_patch_ref }}
+          BOOT_BLOCK: ${{ inputs.boot_block }}
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          DB=".github/scripts/kernel-sources.json"
+
+          fail() { echo "::error::$1"; exit 1; }
+          warn() { echo "::warning::$1"; }
+          is_true() { case "$1" in true|1|yes|on) return 0;; *) return 1;; esac; }
+
+          ENABLE_KPM=$(is_true "$ENABLE_KPM" && echo 1 || echo 0)
+          ENABLE_SUSFS=$(is_true "$ENABLE_SUSFS" && echo 1 || echo 0)
+          ENABLE_BBG=$(is_true "$ENABLE_BBG" && echo 1 || echo 0)
+          ENABLE_BBRV1=$(is_true "$ENABLE_BBRV1" && echo 1 || echo 0)
+          ENABLE_UNICODE_FIX=$(is_true "$ENABLE_UNICODE_FIX" && echo 1 || echo 0)
+
+          # 读 GitHub 仓库某 ref 的 Makefile，返回实际内核版本（如 6.1.118）
+          gh_kver() {
+            local repo="$1" ref="$2" refq
+            refq=$(jq -rn --arg r "$ref" '$r|@uri')
+            curl -fsSL -H "Authorization: Bearer $GH_TOKEN" \
+              "https://api.github.com/repos/${repo}/contents/Makefile?ref=${refq}" \
+              | jq -r '.content // ""' | base64 -d 2>/dev/null | head -n 40 \
+              | sed -nE 's/^(VERSION|PATCHLEVEL|SUBLEVEL)[[:space:]]*=[[:space:]]*([0-9]+).*/\1=\2/p' \
+              | awk -F= '{v[$1]=$2} END { if (v["VERSION"]!="" && v["PATCHLEVEL"]!="") printf "%s.%s.%s", v["VERSION"], v["PATCHLEVEL"], (v["SUBLEVEL"]==""?"0":v["SUBLEVEL"]) }'
+          }
+
+          # ---------- 1) 内核源码条目 ----------
+          if [ "$VENDOR" = "custom" ]; then
+            [ -n "$CUSTOM_KERNEL_REPO" ] || fail "vendor=custom 时必须填写 custom_kernel_repo"
+            [ -n "$CUSTOM_KERNEL_BRANCH" ] || fail "vendor=custom 时必须填写 custom_kernel_branch"
+            KERNEL_REPO="$CUSTOM_KERNEL_REPO"
+            KERNEL_REF="$CUSTOM_KERNEL_BRANCH"
+            DEFCONFIG_HINT="${CUSTOM_DEFCONFIG:-gki}"
+            ARCH="arm64"
+            BOOT_BLK="${BOOT_BLOCK:-/dev/block/bootdevice/by-name/boot}"
+            SOURCE_LABEL="custom"
+            FRAGMENTS=""
+            warn "自定义源码路径：不享受“已验证”标记，产物将标注 custom-source。"
+            case "$KERNEL_REPO" in
+              http*)
+                ACT=""
+                ;;
+              *)
+                # owner/repo 形式：仍按 Makefile 实测版本校验，避免产出与所选版本不符的内核
+                REPO_GH=$(printf '%s' "$KERNEL_REPO" | sed -E 's#(https?://github\.com/)?##; s#\.git$##')
+                ACT=$(gh_kver "$REPO_GH" "$KERNEL_REF" || true)
+                [ -n "$ACT" ] && [ "$ACT" != "$KERNEL_VERSION" ] && \
+                  fail "自定义仓库 ${REPO_GH}@${KERNEL_REF} 实际内核版本 ${ACT} 与所选 ${KERNEL_VERSION} 不一致。"
+                ;;
+            esac
+          else
+            row=$(jq -r --arg v "$VENDOR" --arg d "$DEVICE" '
+              .sources[] | select(.vendor==$v and (.device==$d or .codename==$d))' "$DB")
+            [ -n "$row" ] && [ "$row" != "null" ] || \
+              fail "kernel-sources.json 中未找到 vendor=${VENDOR} + device=${DEVICE}。可改用 vendor=custom 提供完整源码。"
+            KERNEL_REPO=$(echo "$row" | jq -r '.repo')
+            REPO_TYPE=$(echo "$row" | jq -r '.repo_type // "github"')
+            REF_TYPE=$(echo "$row" | jq -r '.ref_type // "branch"')
+            REF_HINT=$(echo "$row" | jq -r '.ref_hint // ""')
+            DEFCONFIG_HINT=$(echo "$row" | jq -r '.defconfig // "gki"')
+            ARCH=$(echo "$row" | jq -r '.arch // "arm64"')
+            FRAGMENTS=$(echo "$row" | jq -r '.fragments // [] | join("\n")')
+            BOOT_BLK="${BOOT_BLOCK:-$(echo "$row" | jq -r '.boot_block // ""')}"
+            VERIFIED=$(echo "$row" | jq -r '.verified // false')
+            SOURCE_LABEL=$(echo "$row" | jq -r 'if .codename != "" then .codename else .device end')
+            [ "$VERIFIED" = "true" ] || warn "该条目 verified=false：请确认仓库/分支/defconfig，或改走 vendor=custom。"
+            [ -n "$KERNEL_REPO" ] || fail "该机型在数据库中的 repo 为空：需先确认官方源码仓库，或走 vendor=custom。"
+
+            case "$REPO_TYPE" in
+              googlesource) LIST_URL="$KERNEL_REPO" ;;
+              *) LIST_URL="https://github.com/${KERNEL_REPO}.git" ;;
+            esac
+
+            if [ "$REF_TYPE" = "tag" ]; then
+              CANDIDATES=$(git ls-remote --tags "$LIST_URL" | awk '{print $2}' | sed 's|refs/tags/||' | grep -v '\^{}')
+            else
+              CANDIDATES=$(git ls-remote --heads "$LIST_URL" | awk '{print $2}' | sed 's|refs/heads/||')
+            fi
+            [ -n "$CANDIDATES" ] || fail "无法从 ${KERNEL_REPO} 列出任何 ${REF_TYPE}，请检查仓库是否存在/可访问。"
+
+            if [ -n "$REF_HINT" ]; then
+              HINTED=$(printf '%s\n' "$CANDIDATES" | grep -E "$REF_HINT" || true)
+              [ -n "$HINTED" ] || fail "仓库 ${KERNEL_REPO} 中没有匹配 ref_hint=${REF_HINT} 的 ${REF_TYPE}。"
+              CANDIDATES="$HINTED"
+            fi
+
+            match=""
+            if [ "$REPO_TYPE" = "googlesource" ]; then
+              # GKI tag 名直接含版本（如 android14-6.1.68_rXX），按版本精确匹配
+              VERESC=$(printf '%s' "$KERNEL_VERSION" | sed 's/\./\\./g')
+              match=$(printf '%s\n' "$CANDIDATES" | grep -E "${VERESC}([^0-9]|$)" | head -n1 || true)
+              [ -n "$match" ] || fail "仓库 ${KERNEL_REPO} 中未找到内核版本 == ${KERNEL_VERSION} 的 tag。"
+            else
+              : > /tmp/candidates.txt
+              for c in $(printf '%s\n' "$CANDIDATES" | head -n 60); do
+                [ -z "$c" ] && continue
+                v=$(gh_kver "$KERNEL_REPO" "$c" || true)
+                printf '%s\t%s\n' "$c" "$v" >> /tmp/candidates.txt
+                if [ -n "$v" ] && [ "$v" = "$KERNEL_VERSION" ]; then match="$c"; break; fi
+              done
+              if [ -z "$match" ]; then
+                echo "::error::仓库 ${KERNEL_REPO} 中未找到内核小版本 == ${KERNEL_VERSION} 的 ${REF_TYPE}（按每个分支 Makefile 实测版本）。"
+                echo "::error::已扫描到的候选如下（前 60 条）："
+                sort -u -t$'\t' -k2 /tmp/candidates.txt | awk -F'\t' '$2!="" {print "::error::  "$1"  ->  "$2}'
+                fail "未找到匹配的内核 tag/branch，拒绝继续（避免产出不可用内核）。"
+              fi
+            fi
+            KERNEL_REF="$match"
+          fi
+
+          # ---------- 2) 管理器解析 ----------
+          INTEGRATE_KSU=1
+          UAPI="none"; KSU_REF=""
+          case "$MANAGER" in
+            kernelsu)      M_REPO="tiann/KernelSU";              M_TYPE=ksu;    APK_PAT="KernelSU" ;;
+            kernelsu-next) M_REPO="KernelSU-Next/KernelSU-Next"; M_TYPE=ksu;    APK_PAT="KernelSU" ;;
+            sukisu-ultra)  M_REPO="SukiSU-Ultra/SukiSU-Ultra";  M_TYPE=ksu;    APK_PAT="SukiSU" ;;
+            sukisu-nova)   M_REPO="SukiSU-Nova/SukiSU-Nova";    M_TYPE=ksu;    APK_PAT="SukiSU" ;;
+            magisk)        M_REPO="topjohnwu/Magisk";            M_TYPE=magisk; APK_PAT="Magisk" ;;
+            magisk-alpha)  M_REPO="vvb2060/Magisk";              M_TYPE=magisk; APK_PAT="Magisk" ;;
+            apatch)        M_REPO="bmax121/APatch";              M_TYPE=apatch; APK_PAT="APatch" ;;
+            custom)
+              [ -n "$CUSTOM_MANAGER_REPO" ] || fail "manager=custom 时必须填写 custom_manager_repo"
+              M_REPO="$CUSTOM_MANAGER_REPO"; M_TYPE=ksu; APK_PAT=""
+              warn "社区自定义管理器，未经验证：${M_REPO}"
+              ;;
+            *) fail "未知管理器：$MANAGER" ;;
+          esac
+
+          if [ "$MANAGER" = "custom" ] && [ -n "$CUSTOM_MANAGER_REF" ]; then
+            RELEASE_JSON=$(curl -fsSL -H "Authorization: Bearer $GH_TOKEN" "https://api.github.com/repos/${M_REPO}/releases/tags/${CUSTOM_MANAGER_REF}")
+          else
+            RELEASE_JSON=$(curl -fsSL -H "Authorization: Bearer $GH_TOKEN" "https://api.github.com/repos/${M_REPO}/releases/latest")
+          fi
+          MANAGER_VERSION=$(echo "$RELEASE_JSON" | jq -r '.tag_name')
+          [ -n "$MANAGER_VERSION" ] && [ "$MANAGER_VERSION" != "null" ] || fail "无法从 ${M_REPO} 获取 latest release tag。"
+
+          APK_URL=$(echo "$RELEASE_JSON" | jq -r --arg p "$APK_PAT" '
+            ([.assets[] | select(.name | test("(?i)\\.apk$"))] | map(select(.name | test($p)))) as $m
+            | (($m[0].browser_download_url) // ([.assets[] | select(.name | test("(?i)\\.apk$"))][0].browser_download_url) // "")
+          ')
+          APK_NAME=$(echo "$RELEASE_JSON" | jq -r --arg p "$APK_PAT" '
+            ([.assets[] | select(.name | test("(?i)\\.apk$"))] | map(select(.name | test($p)))) as $m
+            | (($m[0].name) // ([.assets[] | select(.name | test("(?i)\\.apk$"))][0].name) // "")
+          ')
+          [ -n "$APK_URL" ] && [ "$APK_URL" != "null" ] || fail "release ${MANAGER_VERSION} 中未找到 .apk asset。"
+
+          if [ "$M_TYPE" = "ksu" ]; then
+            # 克隆同 tag 源码解析 UAPI，并用同一 tag 锁定驱动 ref（禁止 latest 模糊匹配）
+            rm -rf /tmp/ksu
+            git clone -q --depth 1 --branch "$MANAGER_VERSION" "https://github.com/${M_REPO}.git" /tmp/ksu
+            UAPI=$(grep -rhoE 'KERNEL_SU_UAPI_VERSION[[:space:]=]+\(?[0-9]+' /tmp/ksu --include='*.h' 2>/dev/null | grep -oE '[0-9]+' | head -n1 || true)
+            [ -z "$UAPI" ] && UAPI=$(grep -rhoE 'KSU_UAPI_VERSION[[:space:]=]+\(?[0-9]+' /tmp/ksu --include='*.h' 2>/dev/null | grep -oE '[0-9]+' | head -n1 || true)
+            [ -n "$UAPI" ] || fail "无法从 ${M_REPO}@${MANAGER_VERSION} 解析 UAPI 版本标识，拒绝继续。"
+            KSU_REF="$MANAGER_VERSION"
+          elif [ "$M_TYPE" = "apatch" ]; then
+            INTEGRATE_KSU=0
+            KP=$(echo "$RELEASE_JSON" | jq -r '.body // ""' | grep -oE 'KernelPatch[^0-9]*[0-9]+\.[0-9]+\.[0-9]+' | grep -oE '[0-9]+\.[0-9]+\.[0-9]+' | head -n1 || true)
+            [ -n "$KP" ] || fail "无法从 APatch release ${MANAGER_VERSION} 解析 KernelPatch 版本，拒绝继续。"
+            UAPI="kernelpatch-$KP"
+          else
+            INTEGRATE_KSU=0
+          fi
+
+          # ---------- 3) 功能兼容性校验 ----------
+          EXTRA_CONFIGS=""
+          if [ "$ENABLE_KPM" = "1" ]; then
+            case "$MANAGER" in
+              kernelsu) fail "KPM 需要 KernelSU-Next / SukiSU-Ultra 等衍生分支；原版 KernelSU 不支持 KPM。" ;;
+              magisk|magisk-alpha|apatch) fail "KPM 是内核级特性，Magisk/APatch 路径不支持。" ;;
+            esac
+            EXTRA_CONFIGS="${EXTRA_CONFIGS}CONFIG_KPM=y\n"
+          fi
+          if [ "$ENABLE_SUSFS" = "1" ]; then
+            [ "$INTEGRATE_KSU" = "1" ] || fail "SUSFS 需要集成 KernelSU 族驱动；Magisk/APatch 路径不支持。"
+            EXTRA_CONFIGS="${EXTRA_CONFIGS}CONFIG_KSU_SUSFS=y\n"
+          fi
+          # BBG 与 Unicode 为补丁型特性，无固定 CONFIG，在 build 阶段以“补丁应用成功”作为验收
+          if [ "$ENABLE_BBG" = "1" ]; then
+            [ -z "$BBG_PATCH_REPO" ] && fail "BBG 未内置已验证源码引用，必须填写 bbg_patch_repo 提供补丁仓库。"
+          fi
+          if [ "$ENABLE_BBRV1" = "1" ]; then
+            EXTRA_CONFIGS="${EXTRA_CONFIGS}CONFIG_TCP_CONG_BBR=y\n"
+          fi
+
+          MAJOR=$(printf '%s' "$KERNEL_VERSION" | cut -d. -f1)
+          if [ "$MAJOR" = "4" ]; then
+            warn "内核 ${KERNEL_VERSION} 为非 GKI 4.x 路径：KPM/SUSFS/BBG 等 GKI 2.0 新特性可用性受限，已按管理器能力降级或拒绝。"
+          fi
+
+          # ---------- 4) 输出 ----------
+          ARTIFACT_BASE="${VENDOR}_${SOURCE_LABEL}_${KERNEL_VERSION}_${MANAGER}_${MANAGER_VERSION}"
+          echo "kernel_repo=$KERNEL_REPO" >> "$GITHUB_OUTPUT"
+          echo "kernel_ref=$KERNEL_REF" >> "$GITHUB_OUTPUT"
+          echo "kernel_defconfig=$DEFCONFIG_HINT" >> "$GITHUB_OUTPUT"
+          echo "kernel_arch=$ARCH" >> "$GITHUB_OUTPUT"
+          echo "boot_block=$BOOT_BLK" >> "$GITHUB_OUTPUT"
+          echo "source_label=$SOURCE_LABEL" >> "$GITHUB_OUTPUT"
+          echo "manager=$MANAGER" >> "$GITHUB_OUTPUT"
+          echo "manager_repo=$M_REPO" >> "$GITHUB_OUTPUT"
+          echo "manager_version=$MANAGER_VERSION" >> "$GITHUB_OUTPUT"
+          echo "manager_apk_url=$APK_URL" >> "$GITHUB_OUTPUT"
+          echo "manager_apk_name=$APK_NAME" >> "$GITHUB_OUTPUT"
+          echo "uapi_version=$UAPI" >> "$GITHUB_OUTPUT"
+          echo "ksu_ref=$KSU_REF" >> "$GITHUB_OUTPUT"
+          echo "integrate_ksu=$INTEGRATE_KSU" >> "$GITHUB_OUTPUT"
+          echo "enable_kpm=$ENABLE_KPM" >> "$GITHUB_OUTPUT"
+          echo "enable_susfs=$ENABLE_SUSFS" >> "$GITHUB_OUTPUT"
+          echo "enable_bbg=$ENABLE_BBG" >> "$GITHUB_OUTPUT"
+          echo "enable_bbrv1=$ENABLE_BBRV1" >> "$GITHUB_OUTPUT"
+          echo "enable_unicode_fix=$ENABLE_UNICODE_FIX" >> "$GITHUB_OUTPUT"
+          {
+            echo "extra_configs<<EOF"
+            printf '%b' "$EXTRA_CONFIGS"
+            echo "EOF"
+          } >> "$GITHUB_OUTPUT"
+          {
+            echo "kernel_fragments<<EOF"
+            printf '%s' "$FRAGMENTS"
+            echo "EOF"
+          } >> "$GITHUB_OUTPUT"
+          echo "artifact_base=$ARTIFACT_BASE" >> "$GITHUB_OUTPUT"
+
+          echo "--- resolve summary ---"
+          echo "kernel : $KERNEL_REPO @ $KERNEL_REF (${KERNEL_VERSION} locked) [$SOURCE_LABEL]"
+          echo "manager: $M_REPO @ $MANAGER_VERSION | UAPI: $UAPI | integrate_ksu: $INTEGRATE_KSU"
+          echo "features: kpm=$ENABLE_KPM susfs=$ENABLE_SUSFS bbg=$ENABLE_BBG bbrv1=$ENABLE_BBRV1 unicode=$ENABLE_UNICODE_FIX"
+
+  # --------------------------------------------------------------------------
+  # 2. 编译
+  # --------------------------------------------------------------------------
+  build:
+    name: Build kernel
+    needs: resolve-versions
+    runs-on: ubuntu-24.04
+    timeout-minutes: 240
+    steps:
+      - name: Install toolchain & deps
+        run: |
+          sudo apt-get update -y
+          sudo apt-get install -y build-essential bc bison flex libssl-dev libelf-dev \
+            cpio zip unzip curl git jq python3 libncurses-dev \
+            gcc-aarch64-linux-gnu gcc-arm-linux-gnueabi xz-utils
+          CV="$AOSP_CLANG_VERSION"
+          case "$CV" in clang-*) ;; *) CV="clang-$CV";; esac
+          mkdir -p "$HOME/clang" && cd "$HOME/clang"
+          curl -fsSL -o clang.tar.gz \
+            "https://android.googlesource.com/platform/prebuilts/clang/host/linux-x86/+archive/refs/heads/main/${CV}.tar.gz"
+          tar xf clang.tar.gz
+          echo "$HOME/clang/bin" >> "$GITHUB_PATH"
+          clang --version
+
+      - name: Checkout kernel source (locked ref)
+        env:
+          KERNEL_REPO: ${{ needs.resolve-versions.outputs.kernel_repo }}
+          KERNEL_REF: ${{ needs.resolve-versions.outputs.kernel_ref }}
+        run: |
+          case "$KERNEL_REPO" in
+            http*) CLONE_URL="$KERNEL_REPO" ;;
+            *) CLONE_URL="https://github.com/${KERNEL_REPO}.git" ;;
+          esac
+          git clone -q --depth 1 --single-branch --branch "$KERNEL_REF" "$CLONE_URL" kernel
+          echo "KERNEL_DIR=$PWD/kernel" >> "$GITHUB_ENV"
+
+      - name: Integrate KernelSU driver (built_in)
+        if: needs.resolve-versions.outputs.integrate_ksu == '1'
+        env:
+          MANAGER_REPO: ${{ needs.resolve-versions.outputs.manager_repo }}
+          KSU_REF: ${{ needs.resolve-versions.outputs.ksu_ref }}
+        run: |
+          set -euo pipefail
+          cd "$KERNEL_DIR"
+          rm -rf /tmp/ksu
+          git clone -q --depth 1 --branch "$KSU_REF" "https://github.com/${MANAGER_REPO}.git" /tmp/ksu
+          if [ -d "common/drivers" ]; then DRIVER_DIR="$PWD/common/drivers"; else DRIVER_DIR="$PWD/drivers"; fi
+          ln -sfn "$(realpath --relative-to="$DRIVER_DIR" /tmp/ksu/kernel)" "$DRIVER_DIR/kernelsu"
+          grep -q "kernelsu" "$DRIVER_DIR/Makefile" || printf '\nobj-$(CONFIG_KSU) += kernelsu/\n' >> "$DRIVER_DIR/Makefile"
+          grep -q 'source "drivers/kernelsu/Kconfig"' "$DRIVER_DIR/Kconfig" || \
+            sed -i '/^endmenu/i\source "drivers/kernelsu/Kconfig"' "$DRIVER_DIR/Kconfig"
+          echo "KernelSU driver integrated (built_in) @ $KSU_REF"
+
+      - name: Apply SUSFS patches
+        if: needs.resolve-versions.outputs.enable_susfs == '1'
+        run: |
+          set -euo pipefail
+          cd "$KERNEL_DIR"
+          git clone -q --depth 1 https://gitlab.com/simonpunk/susfs4ksu.git /tmp/susfs || \
+            git clone -q --depth 1 https://github.com/simonpunk/susfs4ksu.git /tmp/susfs
+          # kernel 补丁打到内核树，ksu 补丁打到 KernelSU 源码(/tmp/ksu)
+          for p in /tmp/susfs/kernel_patch/*.patch; do
+            [ -e "$p" ] || continue
+            git apply --check "$p" || { echo "::error::SUSFS kernel 补丁冲突: $p"; exit 1; }
+            git apply "$p"
+          done
+          if [ -d /tmp/ksu ]; then
+            (cd /tmp/ksu && for p in /tmp/susfs/ksu_patch/*.patch; do
+              [ -e "$p" ] || continue
+              git apply --check "$p" || { echo "::error::SUSFS ksu 补丁冲突: $p"; exit 1; }
+              git apply "$p"
+            done)
+          fi
+          echo "SUSFS patches applied"
+
+      - name: Apply Unicode zero-width bypass fix
+        if: needs.resolve-versions.outputs.enable_unicode_fix == '1'
+        run: |
+          set -euo pipefail
+          cd "$KERNEL_DIR"
+          git clone -q --depth 1 https://github.com/qingxuan40/Unicode_bypass_Fix.git /tmp/ubf
+          PATCH=$(find /tmp/ubf -maxdepth 2 -name '*.patch' | head -n1 || true)
+          [ -n "$PATCH" ] || { echo "::error::Unicode_bypass_Fix 仓库中未找到 .patch 文件。"; exit 1; }
+          git apply --check "$PATCH" || { echo "::error::Unicode 零宽绕过补丁应用失败（可能与内核版本不匹配）: $PATCH"; exit 1; }
+          git apply "$PATCH"
+          echo "Unicode zero-width bypass fix applied: $PATCH"
+
+      - name: Apply BBG patch
+        if: needs.resolve-versions.outputs.enable_bbg == '1'
+        env:
+          BBG_PATCH_REPO: ${{ inputs.bbg_patch_repo }}
+          BBG_PATCH_REF: ${{ inputs.bbg_patch_ref }}
+        run: |
+          set -euo pipefail
+          cd "$KERNEL_DIR"
+          [ -n "$BBG_PATCH_REPO" ] || { echo "::error::BBG 补丁仓库未提供。"; exit 1; }
+          REF_ARG=""; [ -z "$BBG_PATCH_REF" ] || REF_ARG="--branch $BBG_PATCH_REF"
+          git clone -q --depth 1 $REF_ARG "https://github.com/${BBG_PATCH_REPO}.git" /tmp/bbg
+          N=0
+          for p in $(find /tmp/bbg -maxdepth 3 -name '*.patch' | sort); do
+            git apply --check "$p" || { echo "::error::BBG 补丁冲突: $p"; exit 1; }
+            git apply "$p"; N=$((N+1))
+          done
+          [ "$N" -gt 0 ] || { echo "::error::BBG 补丁仓库中未找到任何 .patch。"; exit 1; }
+          echo "BBG patches applied ($N)"
+
+      - name: Write config & build
+        env:
+          KERNEL_ARCH: ${{ needs.resolve-versions.outputs.kernel_arch }}
+          KERNEL_DEFCONFIG: ${{ needs.resolve-versions.outputs.kernel_defconfig }}
+          EXTRA_CONFIGS: ${{ needs.resolve-versions.outputs.extra_configs }}
+          KERNEL_FRAGMENTS: ${{ needs.resolve-versions.outputs.kernel_fragments }}
+        run: |
+          set -euo pipefail
+          cd "$KERNEL_DIR"
+          export ARCH="$KERNEL_ARCH"
+          export SUBARCH="$KERNEL_ARCH"
+
+          # 定位 defconfig（提示名可能带 vendor/ 前缀），找不到即失败
+          DEF=""
+          for cand in \
+            "arch/${ARCH}/configs/${KERNEL_DEFCONFIG}" \
+            "arch/${ARCH}/configs/vendor/${KERNEL_DEFCONFIG}" \
+            "arch/${ARCH}/configs/${KERNEL_DEFCONFIG}_defconfig" \
+            "arch/${ARCH}/configs/vendor/${KERNEL_DEFCONFIG}_defconfig" ; do
+            [ -f "$cand" ] && DEF="$cand" && break
+          done
+          [ -n "$DEF" ] || { echo "::error::未找到 defconfig（hint=${KERNEL_DEFCONFIG}）。已尝试常见路径。"; exit 1; }
+          echo "Using defconfig: $DEF"
+
+          # 规范化 defconfig：有 vendor fragment 时用 merge_config.sh 合并（GKI 路径），否则直接复制
+          mkdir -p "arch/${ARCH}/configs"
+          CFG="arch/${ARCH}/configs/dsh_defconfig"
+          if [ -n "$KERNEL_FRAGMENTS" ]; then
+            KCONFIG_CONFIG="$PWD/$CFG" scripts/kconfig/merge_config.sh -m -r -y "$DEF" $KERNEL_FRAGMENTS
+          else
+            cp "$DEF" "$CFG"
+          fi
+          {
+            echo "CONFIG_KSU=y"
+            echo "CONFIG_KALLSYMS=y"
+            echo "CONFIG_KALLSYMS_ALL=y"
+            echo "CONFIG_KPROBES=y"
+          } >> "$CFG"
+          if [ -n "$EXTRA_CONFIGS" ]; then printf '%b' "$EXTRA_CONFIGS" >> "$CFG"; fi
+
+          make O=out dsh_defconfig
+          make O=out olddefconfig
+          make O=out savedefconfig
+
+          # 逐项校验必须 =y
+          REQUIRED="CONFIG_KSU CONFIG_KALLSYMS CONFIG_KALLSYMS_ALL"
+          [ -z "$EXTRA_CONFIGS" ] || REQUIRED="$REQUIRED $(printf '%b' "$EXTRA_CONFIGS" | sed -nE 's/^(CONFIG_[A-Za-z0-9_]+)=.*/\1/p' | tr '\n' ' ')"
+          missing=""
+          for c in $REQUIRED; do
+            grep -qE "^${c}=y$" out/.config || missing="$missing $c"
+          done
+          if [ -n "$missing" ]; then
+            echo "::error::以下勾选功能未在 .config 中 =y：$missing"
+            exit 1
+          fi
+          echo "All required CONFIG verified =y in .config"
+
+          # 编译（优先 Image.gz + dtbs；dtbs 不存在时退回仅 Image.gz；modules 尽力而为）
+          make O=out -j"$(nproc)" LLVM=1 \
+            CLANG_TRIPLE=aarch64-linux-gnu- \
+            CROSS_COMPILE=aarch64-linux-gnu- \
+            CROSS_COMPILE_COMPAT=arm-linux-gnueabi- \
+            Image.gz dtbs || \
+          make O=out -j"$(nproc)" LLVM=1 \
+            CLANG_TRIPLE=aarch64-linux-gnu- \
+            CROSS_COMPILE=aarch64-linux-gnu- \
+            CROSS_COMPILE_COMPAT=arm-linux-gnueabi- \
+            Image.gz
+          make O=out -j"$(nproc)" LLVM=1 \
+            CLANG_TRIPLE=aarch64-linux-gnu- \
+            CROSS_COMPILE=aarch64-linux-gnu- \
+            CROSS_COMPILE_COMPAT=arm-linux-gnueabi- \
+            modules || echo "modules 编译跳过/失败（built_in root 通常不需要）"
+
+          IMG=""
+          for f in out/arch/${ARCH}/boot/Image.gz out/arch/${ARCH}/boot/Image; do
+            [ -f "$f" ] && IMG="$f" && break
+          done
+          [ -n "$IMG" ] || { echo "::error::编译完成但未找到 Image/Image.gz。"; exit 1; }
+          echo "Built: $IMG"
+
+      - name: Upload kernel boot artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: kernel-output-${{ needs.resolve-versions.outputs.artifact_base }}
+          path: |
+            kernel/out/arch/arm64/boot/Image.gz
+            kernel/out/arch/arm64/boot/Image
+            kernel/out/arch/arm64/boot/dts/**
+          if-no-files-found: error
+
+  # --------------------------------------------------------------------------
+  # 3. 打包
+  # --------------------------------------------------------------------------
+  package:
+    name: Package AK3 + APK
+    needs: [resolve-versions, build]
+    runs-on: ubuntu-24.04
+    steps:
+      - name: Checkout repo (AnyKernel template)
+        uses: actions/checkout@v4
+
+      - name: Install zip
+        run: sudo apt-get update -y && sudo apt-get install -y zip unzip curl jq
+
+      - name: Download kernel output
+        uses: actions/download-artifact@v4
+        with:
+          name: kernel-output-${{ needs.resolve-versions.outputs.artifact_base }}
+          path: boot-out
+
+      - name: Fetch AnyKernel3 template
+        run: |
+          curl -fsSL -o ak3.zip https://github.com/osm0sis/AnyKernel3/archive/refs/heads/master.zip
+          unzip -q ak3.zip && mv AnyKernel3-master ak3
+          rm -f ak3/Image ak3/Image.gz ak3/Image.lz4 ak3/zImage ak3/dtb ak3/dtbo 2>/dev/null || true
+
+      - name: Assemble AnyKernel3 zip
+        env:
+          ARTIFACT_BASE: ${{ needs.resolve-versions.outputs.artifact_base }}
+          BOOT_BLOCK: ${{ needs.resolve-versions.outputs.boot_block }}
+        run: |
+          set -euo pipefail
+          # 选择 Image.gz 优先（download-artifact 后递归查找，兼容任意嵌套结构）
+          IMG=$(find boot-out -name 'Image.gz' | head -n1 || true)
+          [ -z "$IMG" ] && IMG=$(find boot-out -name 'Image' | head -n1 || true)
+          [ -n "$IMG" ] || { echo "::error::未找到内核 Image。"; exit 1; }
+
+          case "$IMG" in
+            *.gz) cp "$IMG" ak3/Image.gz ;;
+            *) cp "$IMG" ak3/Image ;;
+          esac
+
+          # 用模板生成 anykernel.sh（file_getprop 要求 key= 顶格，故用模板 + sed 而非 heredoc）
+          sed -e "s|__KERNEL_STRING__|${ARTIFACT_BASE}|g" \
+              -e "s|__BLOCK__|${BOOT_BLOCK}|g" \
+              .github/scripts/anykernel.template > ak3/anykernel.sh
+
+          ZIP_NAME="${ARTIFACT_BASE}.zip"
+          (cd ak3 && zip -r9 "../$ZIP_NAME" . -x '*.git*')
+          echo "AK3_ZIP=$PWD/$ZIP_NAME" >> "$GITHUB_ENV"
+          ls -lh "$PWD/$ZIP_NAME"
+
+      - name: Download manager APK
+        env:
+          MANAGER_APK_URL: ${{ needs.resolve-versions.outputs.manager_apk_url }}
+          MANAGER_APK_NAME: ${{ needs.resolve-versions.outputs.manager_apk_name }}
+        run: |
+          curl -fsSL -o "$MANAGER_APK_NAME" "$MANAGER_APK_URL"
+          echo "APK=$PWD/$MANAGER_APK_NAME" >> "$GITHUB_ENV"
+          ls -lh "$MANAGER_APK_NAME"
+
+      - name: Upload AK3 zip artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: ak3-${{ needs.resolve-versions.outputs.artifact_base }}
+          path: ${{ env.AK3_ZIP }}
+          if-no-files-found: error
+
+      - name: Upload manager APK artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: manager-apk-${{ needs.resolve-versions.outputs.artifact_base }}
+          path: ${{ env.APK }}
+          if-no-files-found: error
+
+      - name: Summary
+        env:
+          ARTIFACT_BASE: ${{ needs.resolve-versions.outputs.artifact_base }}
+          MANAGER: ${{ needs.resolve-versions.outputs.manager }}
+          MANAGER_VERSION: ${{ needs.resolve-versions.outputs.manager_version }}
+          UAPI: ${{ needs.resolve-versions.outputs.uapi_version }}
+          INTEGRATE_KSU: ${{ needs.resolve-versions.outputs.integrate_ksu }}
+        run: |
+          MODE="built_in（KernelSU 驱动集成进内核）"
+          [ "$INTEGRATE_KSU" = "0" ] && MODE="仅内核 Image（Magisk/APatch 走各自修补流程，不集成 KSU 驱动）"
+          {
+            echo "## Rooted Kernel AK3 Build"
+            echo "- 管理器: \`$MANAGER\` @ \`$MANAGER_VERSION\`"
+            echo "- UAPI / 版本标识: \`$UAPI\`"
+            echo "- root 模式: $MODE"
+            echo "- 产物: \`ak3-$ARTIFACT_BASE.zip\` + \`manager-apk-$ARTIFACT_BASE\`"
+          } >> "$GITHUB_STEP_SUMMARY"
