@@ -414,23 +414,21 @@ jobs:
           sudo apt-get update -y
           sudo apt-get install -y build-essential bc bison flex libssl-dev libelf-dev \
             cpio zip unzip curl git jq python3 libncurses-dev \
-            gcc-aarch64-linux-gnu gcc-arm-linux-gnueabi xz-utils
-          CV="$AOSP_CLANG_VERSION"
-          case "$CV" in clang-*) ;; *) CV="clang-$CV";; esac
-          mkdir -p "$HOME/clang" && cd "$HOME/clang"
-          # googlesource +archive 的 ref 与后缀因仓库而异，逐个尝试直到成功
-          OK=0
-          for ref in refs/heads/master refs/heads/main; do
-            for suf in ".tar.gz" ""; do
-              url="https://android.googlesource.com/platform/prebuilts/clang/host/linux-x86/+archive/${ref}/${CV}${suf}"
-              echo "try: $url"
-              if curl -fsSL --connect-timeout 20 -o clang.tar.gz "$url"; then OK=1; echo "OK: $url"; break 2; fi
-            done
+            gcc-aarch64-linux-gnu gcc-arm-linux-gnueabi xz-utils lz4 dwarves \
+            clang lld llvm
+          # 用 Ubuntu 自带 clang（稳定、无需下载 1GB 预编译包）。
+          # Ubuntu 的 llvm-* 工具可能带版本号，而内核 LLVM=1 需要无版本号命令，缺失则补软链。
+          CV=$(clang --version | grep -oE 'version [0-9]+' | grep -oE '[0-9]+' | head -n1)
+          for t in ar nm objcopy objdump readelf strip ranlib size; do
+            if ! command -v "llvm-$t" >/dev/null 2>&1; then
+              src=$(ls /usr/bin/llvm-${t}-${CV} 2>/dev/null | head -n1 || true)
+              [ -n "$src" ] && sudo ln -sf "$src" "/usr/local/bin/llvm-$t"
+            fi
           done
-          [ "$OK" = 1 ] || { echo "::error::无法下载 AOSP clang ${CV}（master/main、含/不含 .tar.gz 均失败）"; exit 1; }
-          tar xf clang.tar.gz
-          echo "$HOME/clang/bin" >> "$GITHUB_PATH"
-          "$HOME/clang/bin/clang" --version
+          command -v ld.lld >/dev/null 2>&1 || sudo ln -sf "$(command -v ld.lld-${CV})" /usr/local/bin/ld.lld
+          echo "clang: $(clang --version | head -n1)"
+          for t in ar nm objcopy objdump readelf strip ranlib size; do command -v "llvm-$t" >/dev/null || echo "MISSING llvm-$t"; done
+          echo "ld.lld: $(command -v ld.lld || echo MISSING)"
 
       - name: Checkout kernel source (locked ref)
         env:
