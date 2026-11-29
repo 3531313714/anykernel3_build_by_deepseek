@@ -1,0 +1,36 @@
+### AnyKernel3 Ramdisk Mod Script
+## osm0sis @ xda-developers
+## dsh-next: __KERNEL_STRING__ 与 __BLOCK__ 由 workflow 在打包时替换
+
+### AnyKernel setup
+# global properties
+properties() { '
+kernel.string=__KERNEL_STRING__
+do.devicecheck=0
+do.modules=0
+do.systemless=0
+do.cleanup=1
+do.cleanuponabort=0
+'; } # end properties
+
+### AnyKernel install
+## boot files attributes
+boot_attributes() {
+set_perm_recursive 0 0 755 644 $RAMDISK/*;
+set_perm_recursive 0 0 750 750 $RAMDISK/init* $RAMDISK/sbin;
+} # end attributes
+
+# boot shell variables
+BLOCK=__BLOCK__;
+IS_SLOT_DEVICE=1;
+RAMDISK_COMPRESSION=auto;
+PATCH_VBMETA_FLAG=auto;
+
+# import functions/variables and setup patching - see for reference (DO NOT REMOVE)
+. tools/ak3-core.sh;
+
+# boot install
+dump_boot;
+
+write_boot;
+## end install
