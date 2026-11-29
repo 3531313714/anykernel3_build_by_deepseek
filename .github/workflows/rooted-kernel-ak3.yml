@@ -570,6 +570,9 @@ jobs:
             echo "# CONFIG_LTO_CLANG is not set"
             echo "# CONFIG_LTO_CLANG_THIN is not set"
             echo "# CONFIG_LTO_CLANG_FULL is not set"
+            # clang 18 在 5.15 上栈帧更大，会触发 -Werror,-Wframe-larger-than；关闭 Werror 并放宽栈帧限制
+            echo "CONFIG_WERROR=n"
+            echo "CONFIG_FRAME_WARN=4096"
           } >> "$CFG"
           if [ -n "$EXTRA_CONFIGS" ]; then printf '%s\n' $EXTRA_CONFIGS >> "$CFG"; fi
 
