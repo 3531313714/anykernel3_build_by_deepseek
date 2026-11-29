@@ -134,6 +134,7 @@ jobs:
     outputs:
       kernel_repo: ${{ steps.resolve.outputs.kernel_repo }}
       kernel_ref: ${{ steps.resolve.outputs.kernel_ref }}
+      modules_repo: ${{ steps.resolve.outputs.modules_repo }}
       kernel_defconfig: ${{ steps.resolve.outputs.kernel_defconfig }}
       kernel_arch: ${{ steps.resolve.outputs.kernel_arch }}
       boot_block: ${{ steps.resolve.outputs.boot_block }}
@@ -214,6 +215,7 @@ jobs:
             BOOT_BLK="${BOOT_BLOCK:-/dev/block/bootdevice/by-name/boot}"
             SOURCE_LABEL="custom"
             FRAGMENTS=""
+            MODULES_REPO=""
             warn "自定义源码路径：不享受“已验证”标记，产物将标注 custom-source。"
             case "$KERNEL_REPO" in
               http*)
@@ -239,6 +241,7 @@ jobs:
             DEFCONFIG_HINT=$(echo "$row" | jq -r '.defconfig // "gki"')
             ARCH=$(echo "$row" | jq -r '.arch // "arm64"')
             FRAGMENTS=$(echo "$row" | jq -r '.fragments // [] | join("\n")')
+            MODULES_REPO=$(echo "$row" | jq -r '.modules_repo // ""')
             BOOT_BLK="${BOOT_BLOCK:-$(echo "$row" | jq -r '.boot_block // ""')}"
             VERIFIED=$(echo "$row" | jq -r '.verified // false')
             SOURCE_LABEL=$(echo "$row" | jq -r 'if .codename != "" then .codename else .device end')
@@ -371,6 +374,7 @@ jobs:
           ARTIFACT_BASE="${VENDOR}_${SOURCE_LABEL}_${KERNEL_VERSION}_${MANAGER}_${MANAGER_VERSION}"
           echo "kernel_repo=$KERNEL_REPO" >> "$GITHUB_OUTPUT"
           echo "kernel_ref=$KERNEL_REF" >> "$GITHUB_OUTPUT"
+          echo "modules_repo=$MODULES_REPO" >> "$GITHUB_OUTPUT"
           echo "kernel_defconfig=$DEFCONFIG_HINT" >> "$GITHUB_OUTPUT"
           echo "kernel_arch=$ARCH" >> "$GITHUB_OUTPUT"
           echo "boot_block=$BOOT_BLK" >> "$GITHUB_OUTPUT"
@@ -434,13 +438,25 @@ jobs:
         env:
           KERNEL_REPO: ${{ needs.resolve-versions.outputs.kernel_repo }}
           KERNEL_REF: ${{ needs.resolve-versions.outputs.kernel_ref }}
+          MODULES_REPO: ${{ needs.resolve-versions.outputs.modules_repo }}
         run: |
           case "$KERNEL_REPO" in
             http*) CLONE_URL="$KERNEL_REPO" ;;
             *) CLONE_URL="https://github.com/${KERNEL_REPO}.git" ;;
           esac
-          git clone -q --depth 1 --single-branch --branch "$KERNEL_REF" "$CLONE_URL" kernel
-          echo "KERNEL_DIR=$PWD/kernel" >> "$GITHUB_ENV"
+          if [ -n "$MODULES_REPO" ]; then
+            # 多仓 workspace：modules/dt -> 根（提供 vendor/ 与 kernel_platform/{build,oplus,qcom,tools}）
+            # 主内核 -> kernel_platform/common，使 common/kernel/oplus_cpu -> ../../../vendor/oplus/kernel/cpu 正确解析
+            WS="$GITHUB_WORKSPACE/build"
+            rm -rf "$WS"
+            git clone -q --depth 1 --single-branch --branch "$KERNEL_REF" "https://github.com/${MODULES_REPO}.git" "$WS"
+            mkdir -p "$WS/kernel_platform"
+            git clone -q --depth 1 --single-branch --branch "$KERNEL_REF" "$CLONE_URL" "$WS/kernel_platform/common"
+            echo "KERNEL_DIR=$WS/kernel_platform/common" >> "$GITHUB_ENV"
+          else
+            git clone -q --depth 1 --single-branch --branch "$KERNEL_REF" "$CLONE_URL" kernel
+            echo "KERNEL_DIR=$PWD/kernel" >> "$GITHUB_ENV"
+          fi
 
       - name: Integrate KernelSU driver (built_in)
         if: needs.resolve-versions.outputs.integrate_ksu == '1'
@@ -592,15 +608,14 @@ jobs:
           done
           [ -n "$IMG" ] || { echo "::error::编译完成但未找到 Image/Image.gz。"; exit 1; }
           echo "Built: $IMG"
+          mkdir -p "$GITHUB_WORKSPACE/kernel-artifacts"
+          cp "$IMG" "$GITHUB_WORKSPACE/kernel-artifacts/"
 
       - name: Upload kernel boot artifact
         uses: actions/upload-artifact@v4
         with:
           name: kernel-output-${{ needs.resolve-versions.outputs.artifact_base }}
-          path: |
-            kernel/out/arch/arm64/boot/Image.gz
-            kernel/out/arch/arm64/boot/Image
-            kernel/out/arch/arm64/boot/dts/**
+          path: kernel-artifacts/**
           if-no-files-found: error
 
   # --------------------------------------------------------------------------
