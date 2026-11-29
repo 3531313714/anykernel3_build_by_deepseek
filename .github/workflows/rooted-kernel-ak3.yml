@@ -565,11 +565,28 @@ jobs:
             echo "CONFIG_KALLSYMS=y"
             echo "CONFIG_KALLSYMS_ALL=y"
             echo "CONFIG_KPROBES=y"
+            # 用户要求：绝不启用 LTO
+            echo "CONFIG_LTO_NONE=y"
+            echo "# CONFIG_LTO_CLANG is not set"
+            echo "# CONFIG_LTO_CLANG_THIN is not set"
+            echo "# CONFIG_LTO_CLANG_FULL is not set"
           } >> "$CFG"
           if [ -n "$EXTRA_CONFIGS" ]; then printf '%s\n' $EXTRA_CONFIGS >> "$CFG"; fi
 
           make O=out dsh_defconfig
           make O=out olddefconfig
+
+          # 用户要求：绝不启用 LTO。OnePlus GKI 默认 ThinLTO，这里强制关闭并断言。
+          if [ -x scripts/config ]; then
+            scripts/config --file out/.config -e LTO_NONE -d LTO_CLANG -d LTO_CLANG_THIN -d LTO_CLANG_FULL -d LTO || true
+            make O=out olddefconfig
+          fi
+          if grep -qE '^CONFIG_LTO_CLANG' out/.config; then
+            echo "::error::LTO 仍被启用，拒绝编译：$(grep -E '^CONFIG_LTO_CLANG' out/.config | tr '\n' ' ')"
+            exit 1
+          fi
+          grep -q '^CONFIG_LTO_NONE=y' out/.config || echo "::warning::CONFIG_LTO_NONE 未显示为 y"
+          echo "LTO disabled: $(grep -E '^CONFIG_LTO' out/.config | tr '\n' ' ')"
           make O=out savedefconfig
 
           # 逐项校验必须 =y
